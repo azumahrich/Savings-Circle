@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Savings Circle</title>
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#1a6b3c">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="shell">
+  <header class="top">
+    <div class="logo">S</div>
+    <h1 id="title">Savings Circle</h1>
+    <button id="logoutBtn" class="hidden" onclick="logout()">Log out</button>
+  </header>
+  <div id="mockBanner" class="notice hidden">Test mode: payments are simulated and no real money moves.</div>
+  <main id="view"></main>
+</div>
+<nav class="bottom hidden" id="nav"><div class="in">
+  <a href="#home" data-v="home"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Home</a>
+  <a href="#join" data-v="join"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>Join</a>
+  <a href="#history" data-v="history"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>History</a>
+  <a href="#alerts" data-v="alerts"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>Alerts<span class="dot hidden" id="unread"></span></a>
+  <a href="#help" data-v="help"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .8-1 1.5v.7"/><circle cx="12" cy="17" r=".6"/></svg>Help</a>
+</div></nav>
+<div id="toast"></div>
+
+<script>
+// ---------- helpers ----------
+let token = null;
+try { token = localStorage.getItem('token'); } catch (e) {}
+let me = null, config = {};
+const view = document.getElementById('view');
+const cedis = p => 'GHS ' + (Number(p) / 100).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const day = d => d ? new Date(d).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+const period = len => len === 'week' ? 'week' : 'month';
+
+// Builds elements safely: text is always set as text, never as HTML.
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on')) el[k] = v;
+    else if (k === 'class') el.className = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    el.appendChild(typeof kid === 'object' ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+function render(...nodes) { view.textContent = ''; nodes.flat().forEach(n => n && view.appendChild(n)); window.scrollTo(0, 0); }
+
+let toastTimer;
+function toast(text, isError) {
+  const t = document.getElementById('toast');
+  t.textContent = text; t.className = 'show' + (isError ? ' err' : '');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.className = '', 4500);
+}
+
+async function api(path, method, body) {
+  const r = await fetch(path, {
+    method: method || 'GET',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && token) { logout(); throw new Error('Please log in again'); }
+  if (!r.ok) throw new Error(data.error || 'Something went wrong');
+  return data;
+}
+// Runs an action from a button, with the button disabled while it works.
+async function act(btn, fn) {
+  if (btn) btn.disabled = true;
+  try { await fn(); } catch (e) { toast(e.message, true); } finally { if (btn) btn.disabled = false; }
+}
+const statusPill = (s) => {
+  const map = { open: 'gold', running: 'green', finished: '', paid: 'green', successful: 'green', held: 'green', refunded: 'green',
+    due: 'gold', pending: 'gold', unpaid: 'gold', late: 'red', missed: 'red', failed: 'red', used: 'red' };
+  return h('span', { class: 'pill ' + (map[s] || '') }, s);
+};
+
+// ---------- navigation ----------
+function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
+window.addEventListener('hashchange', route);
+
+async function route() {
+  const [name, arg] = (location.hash.slice(1) || 'home').split('/');
+  document.getElementById('logoutBtn').classList.toggle('hidden', !token);
+  document.getElementById('nav').classList.toggle('hidden', !token);
+  if (!token) return authView(name === 'signup' ? 'signup' : 'login');
+  try {
+    me = await api('/me');
+  } catch (e) { return; }
+  const dot = document.getElementById('unread');
+  dot.textContent = me.unread; dot.classList.toggle('hidden', !me.unread);
+  document.querySelectorAll('nav.bottom a').forEach(a => a.classList.toggle('on', a.dataset.v === name));
+  try {
+    if (name === 'join') return me.verified ? joinView() : verifyView();
+    if (name === 'verify') return verifyView();
+    if (name === 'group') return groupView(parseInt(arg, 10));
+    if (name === 'history') return historyView();
+    if (name === 'alerts') return alertsView();
+    if (name === 'help') return helpView();
+    return homeView();
+  } catch (e) { toast(e.message, true); }
+}
+
+// ---------- sign up and log in ----------
+function authView(mode) {
+  const phone = h('input', { id: 'phone', type: 'tel', inputmode: 'tel', autocomplete: 'tel', placeholder: '024 123 4567' });
+  const pass = h('input', { id: 'password', type: 'password', autocomplete: mode === 'signup' ? 'new-password' : 'current-password', placeholder: '8 or more characters' });
+  const name = h('input', { id: 'name', autocomplete: 'name', placeholder: 'As on your Ghana Card' });
+  const terms = h('input', { type: 'checkbox', id: 'terms' });
+  const submit = h('button', { class: 'btn' }, mode === 'signup' ? 'Create account' : 'Log in');
+  submit.onclick = () => act(submit, async () => {
+    if (mode === 'signup') {
+      await api('/signup', 'POST', { fullName: name.value, phone: phone.value, password: pass.value, acceptTerms: terms.checked });
+    }
+    const d = await api('/login', 'POST', { phone: phone.value, password: pass.value });
+    token = d.token;
+    try { localStorage.setItem('token', token); } catch (e) {}
+    go(mode === 'signup' ? '#verify' : '#home');
+  });
+  const tabs = h('div', { class: 'seg' },
+    h('button', { class: mode === 'login' ? 'on' : '', onclick: () => authView('login') }, 'Log in'),
+    h('button', { class: mode === 'signup' ? 'on' : '', onclick: () => authView('signup') }, 'Sign up'));
+  render(
+    h('div', { class: 'card' },
+      h('h2', { style: 'margin-top:4px' }, 'Save together, get paid in turn'),
+      h('p', { class: 'muted' }, 'Join a group of people saving the same amount. Each round, one member receives the whole pot, until everyone has been paid once.')),
+    tabs,
+    h('div', { class: 'card' },
+      mode === 'signup' ? [h('label', { for: 'name' }, 'Full name'), name] : null,
+      h('label', { for: 'phone' }, 'MTN MoMo number'), phone,
+      h('label', { for: 'password' }, 'Password'), pass,
+      mode === 'signup' ? h('label', { class: 'check' }, terms,
+        h('span', {}, 'I have read and agree to the ', h('a', { href: '/terms.html', target: '_blank' }, 'terms'), ', including the deposit and missed-payment rules.')) : null,
+      submit)
+  );
+  pass.onkeydown = e => { if (e.key === 'Enter') submit.click(); };
+}
+
+function logout() {
+  try { localStorage.removeItem('token'); } catch (e) {}
+  token = null; me = null;
+  clearInterval(approvalTimer);
+  document.getElementById('toast').className = '';
+  go('#login');
+}
+
+// ---------- identity check ----------
+function verifyView() {
+  const s = me.verification_status;
+  if (me.verified) return render(h('div', { class: 'notice green' }, 'Your identity is verified.'), h('button', { class: 'btn', onclick: () => go('#join') }, 'Join a group'));
+  if (s === 'pending') return render(
+    h('h2', {}, 'Identity check'),
+    h('div', { class: 'card' }, h('h3', {}, 'We are checking your details'), h('p', { class: 'muted' }, 'You will get a notification when your Ghana Card has been checked. You can then join a group.')));
+  const card = h('input', { placeholder: 'GHA-123456789-0', autocapitalize: 'characters' });
+  const file = h('input', { type: 'file', accept: 'image/*', capture: 'environment' });
+  const preview = h('img', { style: 'max-width:100%;border-radius:10px;margin-top:8px', class: 'hidden', alt: 'Ghana Card photo' });
+  let photo = null;
+  file.onchange = async () => {
+    if (!file.files[0]) return;
+    try { photo = await shrink(file.files[0]); preview.src = photo; preview.classList.remove('hidden'); }
+    catch (e) { toast('Could not read that photo. Please try another.', true); }
+  };
+  const btn = h('button', { class: 'btn' }, 'Send for checking');
+  btn.onclick = () => act(btn, async () => {
+    if (!photo) throw new Error('Please add a photo of your Ghana Card');
+    const d = await api('/identity', 'POST', { ghanaCard: card.value, photo });
+    toast(d.message); route();
+  });
+  render(
+    h('h2', {}, 'Identity check'),
+    s === 'rejected' ? h('div', { class: 'notice red' }, 'We could not verify your last details' + (me.verification_note ? ': ' + me.verification_note : '') + '. Please send them again.') : null,
+    h('p', { class: 'muted' }, 'Before you can join a group we need to confirm who you are. This keeps every member’s money safe.'),
+    h('div', { class: 'card' }, h('label', {}, 'Ghana Card number'), card, h('label', {}, 'Photo of your Ghana Card'), file, preview, btn));
+}
+
+// Resize photos on the phone before upload, so they stay small.
+function shrink(fileObj) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(img.src);
+      resolve(c.toDataURL('image/jpeg', 0.85));
+    };
+    img.onerror = reject;
+    img.src = URL.createObjectURL(fileObj);
+  });
+}
+
+// ---------- home ----------
+async function homeView() {
+  const [groups, due] = await Promise.all([api('/my-groups'), api('/my-contributions')]);
+  const out = [h('p', { class: 'muted', style: 'margin:4px 0 0' }, 'Hello, ' + me.full_name.split(' ')[0])];
+
+  if (!me.verified) {
+    out.push(h('div', { class: 'card tap', onclick: () => go('#verify') },
+      h('h3', {}, me.verification_status === 'pending' ? 'Identity check in progress' : 'Verify your identity'),
+      h('p', { class: 'muted' }, me.verification_status === 'pending' ? 'We will let you know when it is done.' : 'Add your Ghana Card to start saving.')));
+  }
+
+  out.push(h('h2', {}, 'Payments due'));
+  if (!due.length) out.push(h('p', { class: 'muted' }, 'Nothing due right now.'));
+  due.forEach(c => {
+    const b = h('button', { class: 'btn small' }, c.pending ? 'Waiting for approval' : 'Pay ' + cedis(c.amount_pesewas));
+    if (c.pending) b.disabled = true;
+    b.onclick = () => act(b, async () => { const d = await api('/pay-contribution', 'POST', { contributionId: c.id }); waitForApproval(d.message); });
+    out.push(h('div', { class: 'card' },
+      h('div', { class: 'row' }, h('h3', {}, 'Group ' + c.group_id + ', round ' + c.round_number), statusPill(c.status)),
+      h('p', { class: 'muted' }, 'Due ' + day(c.due_date)), b));
+  });
+
+  out.push(h('h2', {}, 'My groups'));
+  if (!groups.length) out.push(h('div', { class: 'card center' }, h('p', { class: 'muted' }, 'You have not joined a group yet.'), h('button', { class: 'btn', onclick: () => go('#join') }, 'Join a group')));
+  groups.forEach(m => out.push(groupCard(m)));
+  render(out);
+}
+
+function groupCard(m) {
+  const pot = m.amount_pesewas * m.member_count;
+  const parts = [
+    h('div', { class: 'row' }, h('h3', {}, cedis(m.amount_pesewas) + ' every ' + period(m.round_length)), statusPill(m.status)),
+    h('p', { class: 'muted' }, 'Group ' + m.group_id + ' · Slot ' + m.slot + ' · Pot ' + cedis(pot))
+  ];
+  if (m.status === 'open') {
+    parts.push(h('div', { class: 'progress' }, h('i', { style: 'width:' + (100 * m.funded / m.member_count) + '%' })));
+    parts.push(h('p', { class: 'muted' }, m.joined + ' of ' + m.member_count + ' joined, ' + m.funded + (m.funded === 1 ? ' deposit' : ' deposits') + ' paid. The group starts when all deposits are in.'));
+  }
+  if (m.payout_date) parts.push(h('p', {}, m.payout_status === 'paid' ? 'You were paid on ' + day(m.payout_date) : 'Your payout: ' + day(m.payout_date)));
+  if (m.deposit_status === 'unpaid') {
+    parts.push(h('div', { class: 'notice' }, m.deposit_pending ? 'Deposit request sent. Approve it on your phone.' : 'Pay your deposit of ' + cedis(m.deposit_pesewas) + ' to keep this slot.'));
+  } else {
+    parts.push(h('p', { class: 'muted' }, 'Deposit ' + cedis(m.deposit_pesewas) + ' · ' + m.deposit_status + (m.deposit_used_pesewas ? ' · ' + cedis(m.deposit_used_pesewas) + ' used' : '')));
+  }
+  return h('div', { class: 'card tap', onclick: () => go('#group/' + m.group_id) }, parts);
+}
+
+// After a MoMo request, check a few times so the screen updates once the member approves.
+let approvalTimer = null;
+function waitForApproval(message) {
+  toast(message);
+  route();
+  clearInterval(approvalTimer);
+  let tries = 0;
+  approvalTimer = setInterval(async () => {
+    tries++;
+    if (tries >= 12 || !token) return clearInterval(approvalTimer);
+    try { await api('/check-payments', 'POST'); } catch (e) {}
+    // Only redraw screens that show payment status, so typing elsewhere is not interrupted.
+    const v = (location.hash.slice(1) || 'home').split('/')[0];
+    if (['home', 'group', 'history'].includes(v)) route();
+  }, 5000);
+}
+
+// ---------- join ----------
+let joinState = { amount: '', roundLength: 'week' };
+function joinView() {
+  const amount = h('input', { type: 'number', inputmode: 'decimal', min: '1', step: '0.01', placeholder: 'For example 100', value: joinState.amount });
+  const seg = h('div', { class: 'seg' });
+  const drawSeg = () => {
+    seg.textContent = '';
+    ['week', 'month'].forEach(v => seg.appendChild(h('button', { class: joinState.roundLength === v ? 'on' : '', onclick: () => { joinState.roundLength = v; drawSeg(); } }, v === 'week' ? 'Weekly' : 'Monthly')));
+  };
+  drawSeg();
+  const results = h('div');
+  const btn = h('button', { class: 'btn' }, 'See open slots');
+  btn.onclick = () => act(btn, async () => {
+    joinState.amount = amount.value;
+    const amountPesewas = Math.round(parseFloat(amount.value) * 100);
+    if (!(amountPesewas > 0)) throw new Error('Enter how much you will contribute each round');
+    const p = await api('/preview?amountPesewas=' + amountPesewas + '&roundLength=' + joinState.roundLength);
+    showSlots(results, p, amountPesewas, joinState.roundLength);
+  });
+  render(
+    h('h2', {}, 'Join a group'),
+    h('div', { class: 'card' },
+      h('label', {}, 'Your contribution each round (GHS)'), amount,
+      h('label', {}, 'How often'), seg, btn),
+    results);
+}
+
+function showSlots(box, p, amountPesewas, roundLength) {
+  let chosen = p.slots[0];
+  const confirmBox = h('div');
+  const grid = h('div', { class: 'slots' });
+  const draw = () => {
+    grid.textContent = '';
+    p.slots.forEach(s => grid.appendChild(h('button', { class: 'slot' + (s === chosen ? ' on' : ''), onclick: () => { chosen = s; draw(); } },
+      h('b', {}, 'Slot ' + s.slot), h('span', {}, 'Gets the pot in ' + period(roundLength) + ' ' + s.slot), h('br'), h('span', {}, 'Deposit ' + cedis(s.depositPesewas)))));
+    confirmBox.textContent = '';
+    if (!chosen) return;
+    const join = h('button', { class: 'btn' }, 'Take slot ' + chosen.slot);
+    join.onclick = () => act(join, async () => {
+      const j = await api('/join', 'POST', { amountPesewas, roundLength, slot: chosen.slot, groupId: p.groupId });
+      afterJoin(j);
+    });
+    confirmBox.appendChild(h('div', { class: 'card' },
+      h('h3', {}, 'Slot ' + chosen.slot + ' summary'),
+      h('div', { class: 'list' },
+        h('div', {}, h('span', {}, 'You pay each ' + period(roundLength)), h('b', {}, cedis(amountPesewas))),
+        h('div', {}, h('span', {}, 'You receive in ' + period(roundLength) + ' ' + chosen.slot), h('b', {}, cedis(p.potPesewas))),
+        h('div', {}, h('span', {}, 'Security deposit (' + Math.round(100 * chosen.depositPesewas / p.potPesewas) + '% of the pot)'), h('b', {}, cedis(chosen.depositPesewas)))),
+      h('p', { class: 'muted' }, 'The deposit is held until the cycle ends and refunded in full if you pay every round. If you miss a payment after the ' + config.graceDays + '-day grace period, it is taken from your deposit so the group is still paid.'),
+      join));
+  };
+  draw();
+  box.textContent = '';
+  box.append(
+    h('div', { class: 'card' },
+      h('div', { class: 'row' }, h('div', {}, h('div', { class: 'muted' }, 'Pot each round'), h('div', { class: 'big' }, cedis(p.potPesewas))),
+        h('span', { class: 'pill gold' }, p.groupId ? p.joined + ' of ' + p.memberCount + ' joined' : 'New group')),
+      h('p', { class: 'muted' }, p.memberCount + ' members · ' + p.memberCount + ' rounds · one payout per ' + period(roundLength) + '. Earlier slots pay a larger deposit.')),
+    h('h2', {}, 'Choose your slot'),
+    p.slots.length ? grid : h('p', { class: 'muted' }, 'No open slots. Try again.'),
+    confirmBox);
+}
+
+function afterJoin(j) {
+  const pay = h('button', { class: 'btn' }, 'Pay deposit ' + cedis(j.depositPesewas));
+  pay.onclick = () => act(pay, async () => { const d = await api('/pay-deposit', 'POST', { membershipId: j.membershipId }); go('#group/' + j.groupId); waitForApproval(d.message); });
+  render(
+    h('div', { class: 'card center' },
+      h('h2', {}, 'Slot ' + j.slot + ' is yours'),
+      h('p', { class: 'muted' }, 'Pay your security deposit to confirm it. A MoMo prompt will appear on your phone. Unpaid slots are released after 48 hours.'),
+      pay,
+      h('button', { class: 'btn ghost', onclick: () => go('#group/' + j.groupId) }, 'Later')));
+}
+
+// ---------- group dashboard ----------
+async function groupView(id) {
+  const d = await api('/groups/' + id);
+  const g = d.group, mine = d.members.find(m => m.me), cr = d.currentRound;
+  const myMembership = (await api('/my-groups')).find(m => m.group_id === id);
+  const out = [h('a', { href: '#home', class: 'muted' }, '‹ Back')];
+  out.push(h('div', { class: 'card' },
+    h('div', { class: 'row' }, h('h3', {}, 'Group ' + g.id), statusPill(g.status)),
+    h('div', { class: 'big' }, cedis(d.potPesewas)),
+    h('p', { class: 'muted' }, cedis(g.amount_pesewas) + ' every ' + period(g.round_length) + ' · ' + g.member_count + ' members · You are slot ' + d.mySlot)));
+
+  if (g.status === 'running' && cr) {
+    const next = d.members.find(m => m.slot === cr.payout_slot);
+    const paid = d.members.filter(m => m.paidThisRound === 'paid' || m.paidThisRound === 'missed').length;
+    out.push(h('div', { class: 'card' },
+      h('div', { class: 'muted' }, 'Round ' + cr.round_number + ' of ' + g.member_count + ' · due ' + day(cr.due_date)),
+      h('h3', {}, (next && next.me ? 'You are' : (next ? next.first_name + ' (slot ' + next.slot + ') is' : 'Slot ' + cr.payout_slot + ' is')) + ' paid this round'),
+      h('div', { class: 'progress' }, h('i', { style: 'width:' + (100 * paid / g.member_count) + '%' })),
+      h('p', { class: 'muted' }, paid + ' of ' + g.member_count + ' payments in')));
+  }
+  if (myMembership && myMembership.deposit_status === 'unpaid' && g.status === 'open') out.push(depositActions(myMembership, d));
+
+  out.push(h('h2', {}, 'Members'));
+  out.push(h('div', { class: 'card' }, d.members.map(m => h('div', { class: 'member' + (m.me ? ' me' : '') + (cr && m.slot === cr.payout_slot ? ' next' : '') },
+    h('div', { class: 'n' }, m.slot),
+    h('div', {}, m.first_name + (m.me ? ' (you)' : ''), h('div', { class: 'muted' }, g.status === 'open' ? 'Deposit ' + (m.deposit_status === 'unpaid' ? 'not paid yet' : 'paid') : 'Gets the pot in round ' + m.slot)),
+    g.status === 'running' && m.paidThisRound ? statusPill(m.paidThisRound) : (g.status === 'open' ? statusPill(m.deposit_status === 'unpaid' ? 'unpaid' : 'paid') : null)))));
+
+  if (d.rounds.length) {
+    out.push(h('h2', {}, 'Payout schedule'));
+    out.push(h('div', { class: 'card list' }, d.rounds.map(r => {
+      const who = d.members.find(m => m.slot === r.payout_slot);
+      return h('div', {}, h('span', {}, 'Round ' + r.round_number + ' · ' + (who ? who.first_name : 'Slot ' + r.payout_slot) + (who && who.me ? ' (you)' : ''), h('div', { class: 'muted' }, day(r.due_date))), statusPill(r.payout_status));
+    })));
+  }
+  if (g.status === 'open') {
+    const left = g.member_count - d.members.length;
+    out.push(h('p', { class: 'muted' }, left > 0 ? left + ' slot' + (left === 1 ? '' : 's') + ' still open. The group starts when it is full and every deposit is paid.' : 'The group is full. It starts when every deposit is paid.'));
+  }
+  render(out);
+}
+
+function depositActions(m, d) {
+  const box = h('div', { class: 'card' });
+  const pay = h('button', { class: 'btn' }, m.deposit_pending ? 'Waiting for your approval' : 'Pay deposit ' + cedis(m.deposit_pesewas));
+  if (m.deposit_pending) pay.disabled = true;
+  pay.onclick = () => act(pay, async () => { const r = await api('/pay-deposit', 'POST', { membershipId: m.membership_id }); waitForApproval(r.message); });
+  const taken = d.members.map(x => x.slot);
+  const free = [];
+  for (let s = 1; s <= d.group.member_count; s++) if (!taken.includes(s)) free.push(s);
+  const sel = h('select', {}, h('option', { value: '' }, 'Move to another open slot…'), free.map(s => h('option', { value: s }, 'Slot ' + s)));
+  sel.onchange = () => sel.value && act(null, async () => {
+    const r = await api('/change-slot', 'POST', { membershipId: m.membership_id, slot: parseInt(sel.value, 10) });
+    toast('You moved to slot ' + r.slot + '. Your deposit is now ' + cedis(r.depositPesewas) + '.'); route();
+  });
+  const leave = h('button', { class: 'btn danger small' }, 'Leave this group');
+  leave.onclick = () => { if (confirm('Leave this group and give up your slot?')) act(leave, async () => { await api('/leave', 'POST', { membershipId: m.membership_id }); go('#home'); }); };
+  box.append(h('h3', {}, 'Confirm your slot'), h('p', { class: 'muted' }, 'Your slot is held for 48 hours until the deposit is paid.'), pay);
+  if (!m.deposit_pending) box.append(h('div', { style: 'margin-top:12px' }, free.length ? sel : null, leave));
+  return box;
+}
+
+// ---------- history ----------
+async function historyView() {
+  const [tx, groups] = await Promise.all([api('/my-transactions'), api('/my-groups')]);
+  const labels = { deposit: 'Security deposit', contribution: 'Contribution', payout: 'Payout received', refund: 'Deposit refund' };
+  const out = [h('h2', {}, 'Payouts and deposits')];
+  if (!groups.length) out.push(h('p', { class: 'muted' }, 'No groups yet.'));
+  groups.forEach(m => out.push(h('div', { class: 'card' },
+    h('div', { class: 'row' }, h('h3', {}, 'Group ' + m.group_id + ' · slot ' + m.slot), statusPill(m.status)),
+    h('div', { class: 'list' },
+      h('div', {}, h('span', {}, 'Payout'), h('span', {}, m.payout_status === 'paid' ? 'Paid ' + day(m.payout_date) : (m.payout_date ? day(m.payout_date) : 'After the group starts'))),
+      h('div', {}, h('span', {}, 'Deposit ' + cedis(m.deposit_pesewas)), statusPill(m.deposit_status)),
+      m.deposit_used_pesewas ? h('div', {}, h('span', {}, 'Used for missed rounds'), h('span', {}, cedis(m.deposit_used_pesewas))) : null))));
+  out.push(h('h2', {}, 'All transactions'));
+  if (!tx.length) out.push(h('p', { class: 'muted' }, 'No transactions yet.'));
+  else out.push(h('div', { class: 'card list' }, tx.map(t => h('div', {},
+    h('div', {}, h('div', {}, labels[t.type] + (t.group_id ? ' · group ' + t.group_id : '')),
+      h('div', { class: 'muted' }, day(t.created_at) + (t.momo_reference ? ' · ref ' + t.momo_reference.slice(0, 8) : '') + (t.note ? ' · ' + t.note : ''))),
+    h('div', { style: 'text-align:right' }, h('div', {}, (t.type === 'payout' || t.type === 'refund' ? '+' : '−') + cedis(t.amount_pesewas)), statusPill(t.status))))));
+  render(out);
+}
+
+// ---------- alerts ----------
+async function alertsView() {
+  const n = await api('/notifications');
+  render(h('h2', {}, 'Notifications'),
+    n.length ? h('div', { class: 'card list' }, n.map(x => h('div', {}, h('div', {}, h('div', { style: x.read ? '' : 'font-weight:650' }, x.message), h('div', { class: 'muted' }, day(x.created_at)))))) : h('p', { class: 'muted' }, 'No notifications yet.'));
+  if (n.some(x => !x.read)) { await api('/notifications/read', 'POST'); document.getElementById('unread').classList.add('hidden'); }
+}
+
+// ---------- help ----------
+function helpView() {
+  const contact = [];
+  if (config.supportPhone) contact.push(h('p', {}, 'Phone or WhatsApp: ', h('a', { href: 'tel:' + config.supportPhone }, config.supportPhone)));
+  if (config.supportEmail) contact.push(h('p', {}, 'Email: ', h('a', { href: 'mailto:' + config.supportEmail }, config.supportEmail)));
+  render(
+    h('h2', {}, 'How it works'),
+    h('div', { class: 'card' },
+      h('p', {}, '1. Choose how much to save each week or month. You are placed in a group of ' + (config.groupSize || 10) + ' people saving the same amount.'),
+      h('p', {}, '2. Pick a slot. Slot 1 is paid first, slot 2 second, and so on.'),
+      h('p', {}, '3. Pay a security deposit: 50% of the pot for slot 1, 40% for slot 2, 30% for slot 3 and 20% from slot 4.'),
+      h('p', {}, '4. The group starts when it is full and every deposit is paid. Each round everyone contributes and one member receives the pot.'),
+      h('p', {}, '5. When the cycle ends, your deposit is refunded to your MoMo wallet if you paid every round.')),
+    h('h2', {}, 'Missed payments'),
+    h('div', { class: 'card' }, h('p', {}, 'A payment not made on the due date is marked late. After ' + config.graceDays + ' days, it is taken from your deposit so the other members are still paid, and your refund is reduced by that amount. If you miss more than your deposit covers, the difference is taken from your payout.')),
+    h('h2', {}, 'Terms and disputes'),
+    h('div', { class: 'card' }, h('p', {}, h('a', { href: '/terms.html', target: '_blank' }, 'Read the full terms')), contact.length ? contact : h('p', { class: 'muted' }, 'Contact details will be added here.')),
+    me && me.is_admin ? h('button', { class: 'btn ghost', onclick: () => location.href = '/admin.html' }, 'Open admin page') : null);
+}
+
+// ---------- start ----------
+fetch('/config').then(r => r.json()).then(c => {
+  config = c;
+  document.getElementById('mockBanner').classList.toggle('hidden', !c.mockPayments);
+}).finally(route);
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js');
+}
+</script>
+</body>
+</html>

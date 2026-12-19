@@ -1,0 +1,60 @@
+# Render Blueprint: creates the web app and its PostgreSQL database in one step.
+# In Render: New > Blueprint > pick your GitHub repo. Render reads this file.
+#
+# Both start on Render's free plan, which is fine for trying it out but NOT for real money:
+#  - the free web service sleeps after 15 minutes without visitors (see README: keep jobs running)
+#  - the free database expires 30 days after it is created
+# Before real members join, change both to a paid plan in the Render dashboard.
+services:
+  - type: web
+    name: savings-circle
+    runtime: node
+    plan: free
+    region: frankfurt          # closest Render region to Ghana
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /config
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: savings-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JOBS_SECRET
+        generateValue: true
+      - key: MOMO_ENV
+        value: mock            # change to sandbox, then live, once you have MTN keys
+      - key: GROUP_SIZE
+        value: "10"
+      - key: GRACE_DAYS
+        value: "3"
+      - key: DEPOSIT_WINDOW_HOURS
+        value: "48"
+      - key: SUPPORT_PHONE
+        sync: false            # Render asks you for these when you create the Blueprint
+      - key: SUPPORT_EMAIL
+        sync: false
+      - key: MOMO_BASE_URL
+        value: https://sandbox.momodeveloper.mtn.com
+      - key: MOMO_COLLECTION_KEY
+        sync: false
+      - key: MOMO_COLLECTION_USER
+        sync: false
+      - key: MOMO_COLLECTION_SECRET
+        sync: false
+      - key: MOMO_DISBURSE_KEY
+        sync: false
+      - key: MOMO_DISBURSE_USER
+        sync: false
+      - key: MOMO_DISBURSE_SECRET
+        sync: false
+
+databases:
+  - name: savings-db
+    plan: free
+    region: frankfurt
+    databaseName: savings
+    user: savings

@@ -1,0 +1,25 @@
+{
+  "name": "savings-circle",
+  "version": "1.0.0",
+  "description": "Rotating savings (susu) app with MTN MoMo payments",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "setup-db": "node scripts/setup-db.js",
+    "make-admin": "node scripts/make-admin.js",
+    "test": "node tests/full-cycle.test.js",
+    "jobs": "node scripts/run-jobs.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "bcrypt": "^6.0.0",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "pg": "^8.23.1"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "private": true
+}

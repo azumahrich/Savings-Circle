@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Savings Circle admin</title>
+<link rel="icon" href="/icon-192.png">
+<link rel="stylesheet" href="/app.css">
+<style>.shell { max-width: 860px; } .photo { max-width: 100%; max-height: 320px; border-radius: 10px; border: 1px solid var(--line); }</style>
+</head>
+<body>
+<div class="shell">
+  <header class="top"><div class="logo">S</div><h1>Admin</h1><button onclick="location.href='/'">Back to app</button></header>
+  <main id="view"><p class="muted">Loading…</p></main>
+</div>
+<div id="toast"></div>
+<script>
+let token = null;
+try { token = localStorage.getItem('token'); } catch (e) {}
+const view = document.getElementById('view');
+const cedis = p => 'GHS ' + (Number(p) / 100).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const day = d => d ? new Date(d).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on')) el[k] = v; else if (k === 'class') el.className = v; else el.setAttribute(k, v);
+  }
+  kids.flat().forEach(c => c != null && c !== false && el.appendChild(typeof c === 'object' ? c : document.createTextNode(String(c))));
+  return el;
+}
+let tt;
+function toast(t, err) { const e = document.getElementById('toast'); e.textContent = t; e.className = 'show' + (err ? ' err' : ''); clearTimeout(tt); tt = setTimeout(() => e.className = '', 4000); }
+async function api(path, method, body) {
+  const r = await fetch(path, { method: method || 'GET', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: body ? JSON.stringify(body) : undefined });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || 'Something went wrong');
+  return d;
+}
+async function act(btn, fn) { btn.disabled = true; try { await fn(); } catch (e) { toast(e.message, true); } finally { btn.disabled = false; } }
+
+// Photos need the login token, so fetch them and show them as local images.
+async function photo(userId) {
+  const r = await fetch('/admin/photo/' + userId, { headers: { Authorization: 'Bearer ' + token } });
+  if (!r.ok) return h('p', { class: 'muted' }, 'No photo');
+  return h('img', { class: 'photo', src: URL.createObjectURL(await r.blob()), alt: 'Ghana Card photo' });
+}
+
+function table(cols, rows) {
+  return h('table', {}, h('tr', {}, cols.map(c => h('th', {}, c[0]))), rows.map(r => h('tr', {}, cols.map(c => h('td', {}, c[1](r))))));
+}
+
+async function load() {
+  let d;
+  try { d = await api('/admin/overview'); }
+  catch (e) { view.textContent = ''; view.append(h('div', { class: 'notice red' }, e.message + '. Log in on the main page with an admin account.')); return; }
+  const out = [];
+
+  const run = h('button', { class: 'btn small' }, 'Run background jobs now');
+  run.onclick = () => act(run, async () => { const r = await api('/admin/run-jobs', 'POST'); toast(r.skipped ? 'Jobs are already running' : 'Jobs finished'); load(); });
+  out.push(h('div', { class: 'row' }, h('p', { class: 'muted' }, 'Jobs run automatically every hour.'), run));
+
+  out.push(h('h2', {}, 'Identity checks (' + d.verifications.length + ')'));
+  if (!d.verifications.length) out.push(h('p', { class: 'muted' }, 'Nothing waiting.'));
+  for (const u of d.verifications) {
+    const note = h('input', { placeholder: 'Reason if rejecting, for example: photo is blurry' });
+    const yes = h('button', { class: 'btn small' }, 'Approve');
+    const no = h('button', { class: 'btn small danger' }, 'Reject');
+    yes.onclick = () => act(yes, async () => { await api('/admin/verify', 'POST', { userId: u.id, approve: true }); toast('Approved'); load(); });
+    no.onclick = () => act(no, async () => { await api('/admin/verify', 'POST', { userId: u.id, approve: false, note: note.value }); toast('Rejected'); load(); });
+    out.push(h('div', { class: 'card' },
+      h('h3', {}, u.full_name), h('p', { class: 'muted' }, u.phone + ' · ' + u.ghana_card + ' · signed up ' + day(u.created_at)),
+      await photo(u.id), h('p', { class: 'muted' }, 'Check the name and number match the card and the card is genuine.'),
+      note, h('div', { class: 'row', style: 'justify-content:flex-start' }, yes, no)));
+  }
+
+  out.push(h('h2', {}, 'Needs attention'));
+  const issues = [];
+  d.failedPayouts.forEach(r => {
+    const b = h('button', { class: 'btn small' }, 'Retry payout');
+    b.onclick = () => act(b, async () => { await api('/admin/retry-payout', 'POST', { roundId: r.round_id }); toast('Payout queued again'); load(); });
+    issues.push(h('div', { class: 'card' }, h('h3', {}, 'Failed payout: group ' + r.group_id + ', round ' + r.round_number),
+      h('p', { class: 'muted' }, 'Slot ' + r.payout_slot + '. Check the transaction with MTN before retrying, so the member is not paid twice.'), b));
+  });
+  d.shortfalls.forEach(s => issues.push(h('div', { class: 'notice red' },
+    s.full_name + ' (' + s.phone + '), group ' + s.group_id + ' slot ' + s.slot + ' has missed ' + cedis(s.short_pesewas) + ' more than their deposit covers. ' +
+    (s.shortfall_recovered_pesewas ? cedis(s.shortfall_recovered_pesewas) + ' was taken from their payout.' : 'It will be taken from their payout if it is still to come.'))));
+  d.failedRefunds.forEach(f => issues.push(h('div', { class: 'notice red' },
+    'Deposit refund of ' + cedis(f.refund_pesewas) + ' to ' + f.full_name + ' (' + f.phone + '), group ' + f.group_id + ', failed 3 times. Pay it by hand and record it.')));
+  out.push(issues.length ? issues : h('p', { class: 'muted' }, 'Nothing needs attention.'));
+
+  out.push(h('h2', {}, 'Pending MoMo transactions (' + d.pendingTransactions.length + ')'));
+  if (d.pendingTransactions.length) out.push(h('div', { class: 'card' }, table(
+    [['ID', t => t.id], ['Type', t => t.type], ['Amount', t => cedis(t.amount_pesewas)], ['Reference', t => t.momo_reference], ['Created', t => day(t.created_at)]],
+    d.pendingTransactions)));
+
+  out.push(h('h2', {}, 'Groups'));
+  out.push(h('div', { class: 'card' }, table(
+    [['ID', g => g.id], ['Amount', g => cedis(g.amount_pesewas) + ' / ' + g.round_length], ['Status', g => g.status],
+     ['Members', g => g.joined + ' of ' + g.member_count + ' (' + g.funded + ' paid deposit)'], ['Started', g => day(g.start_date) || '—']],
+    d.groups)));
+
+  view.textContent = '';
+  view.append(...out.flat());
+}
+load();
+</script>
+</body>
+</html>
